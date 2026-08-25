@@ -1,0 +1,84 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+' Настройки внешнего вида
+LAYOUT_WITH_LEGEND()
+LAYOUT_LEFT_RIGHT()
+
+title C4 System Context Diagram with Detailed Internal View (AS-IS)
+
+' Внешние участники / Роли
+Person(customer, "Конечный клиент", "Оформляет заказы, просматривает каталоги, цены и статусы доставки через цифровые витрины.")
+Person(support, "Оператор поддержки", "Разбирает инциденты. Выполняет ручные проверки и принудительные корректировки состояний заказов.")
+Person(business_user, "Бизнес-пользователь / Операционист", "Управляет акциями, вручную меняет приоритеты и коэффициенты маршрутизации доставки.")
+
+' Внешние соседние системы и контрагенты
+System_Ext(bi_system, "Внутренние BI / Отчёты", "Аналитическая система компании. Формирует управленческую, финансовую и маркетинговую отчетность.")
+System_Ext(marketplaces, "Внешние Маркетплейсы", "Площадки-партнеры. Передают входящие заказы и обновления по собственным веткам логики.")
+System_Ext(payment_providers, "Платёжные провайдеры", "Внешние шлюзы эквайринга. Обрабатывают транзакции, создают платежные сессии.")
+System_Ext(delivery_partners, "Службы доставки", "Логистические партнеры. Принимают заявки на доставку, возвращают статусы исполнения.")
+
+' Детализированная граница платформы RetailCore
+System_Boundary(retail_core, "Платформа RetailCore (Центральный контур)") {
+
+    System(channels, "Интернет-магазин и Мобильные каналы", "Интерфейсы взаимодействия с клиентом (сайт, приложения).")
+
+    ' Граница Java-монолита с внутренними модулями
+    System_Boundary(java_monolith_boundary, "Java-монолит (Центральный контур обработки)") {
+        System(order_api, "Checkout / Order API", "Входная точка для создания и обновления заказов.")
+        System(pricing, "Pricing & Promo Logic", "Расчет цен, скидок и промо-акций. Имеет скрытый fallback-режим.")
+        System(processing, "Order Processing", "Координация создания заказа, резервирования товаров и вызова смежных подсистем. [ДЛЯ РАЗНЫХ ТИПОВ ЗАКАЗА ОТДЕЛЬНЫЕ ВЕТКИ КОДА]")
+        System(statuses, "Status Management", "Логика жизненного цикла заказа (неполная, дублируется в бэтчах).")
+        System(payment_orchestration, "Payment Orchestration", "Инициация и контроль платежных сессий.")
+        System(delivery_routing, "Delivery Routing", "Выбор параметров доставки и первичная маршрутизация.")
+    }
+
+    SystemDb(oracle_db, "Центральная СУБД Oracle", "Хранит транзакции заказов, остатки, справочники. Содержит логику в PL/SQL и staging-таблицы. [ТОЧКА ОТКАЗА]")
+    System(dotnet_service, ".NET Integration Service", "Интеграционный компонент для обработки части партнерских логистических сценариев.")
+    System(async_layer, "Async / Batch Exchange Layer", "Пакетный обмен, буферизация заданий, выгрузок (файлы, скрипты, DB Queues).")
+    System(py_analytics, "Python Analytics Jobs", "Скрипты регулярных аналитических выгрузок и формирования витрин.")
+    System(admin_tools, "Admin / Support Tools", "Административный интерфейс для ручных провевок.")
+}
+
+' Потоки данных: Внешние участники -> Внутренние компоненты
+Rel(customer, channels, "Взаимодействие с витриной", "HTTPS / Мобильный API")
+Rel(support, admin_tools, "Разбор обращений и ручные корректировки", "Web UI")
+Rel(business_user, bi_system, "Просмотр управленческих отчетов", "Визуализация")
+
+' Потоки на вход в Java-монолит
+Rel(channels, order_api, "create/update order", "Синхронный HTTP/REST API")
+Rel(marketplaces, order_api, "Передают заказы и статусы", "Синхронный HTTP/REST API (Push)")
+
+' Внутренние связи модулей Java-монолита
+Rel(order_api, pricing, "Расчет цены и скидок", "Внутренний вызов (в памяти)")
+Rel(order_api, processing, "Создание и обработка заказа", "Внутренний вызов (в памяти)")
+Rel(processing, payment_orchestration, "Инициировать оплату", "Внутренний вызов (в памяти)")
+Rel(processing, delivery_routing, "Выбрать доставку", "Внутренний вызов (в памяти)")
+Rel(admin_tools, statuses, "Ручная проверка / корректировка", "Внутренний вызов / API")
+
+' Связи модулей с базой данных Oracle
+Rel(pricing, oracle_db, "Правила, коэффициенты, legacy promo logic", "JDBC / SQL")
+Rel(processing, oracle_db, "Заказ, резерв, служебные таблицы", "JDBC / SQL (Длинные транзакции)")
+Rel(statuses, oracle_db, "Статусы, история, тех. состояния", "JDBC / SQL")
+Rel(payment_orchestration, oracle_db, "payment_session_id, тех. атрибуты", "JDBC / SQL")
+Rel(delivery_routing, oracle_db, "Правила маршрутизации, партнеры, retry-состояния", "JDBC / SQL")
+
+' Паразитные и обходные связи с СУБД Oracle
+Rel(dotnet_service, oracle_db, "Прямое чтение и запись в обход ядра", "ADO.NET (Staging / Shared Tables) [РИСК]")
+Rel(py_analytics, oracle_db, "Паразитное транзакционное чтение", "Прямые SQL-выборки [РИСК]")
+Rel(admin_tools, oracle_db, "Принудительный апдейт статусов в обход логики", "Прямой SQL (Update) [РИСК]")
+Rel(business_user, oracle_db, "Ручная ночная правка коэффициентов логистики", "SQL-скрипты напрямую в БД [РИСК]")
+Rel(bi_system, oracle_db, "Тяжелые отчетные запросы (блокировки таблиц)", "Прямой SQL-доступ [РИСК]")
+
+' Асинхронный и пакетный обмен
+Rel(processing, async_layer, "События, задания, выгрузки", "Пакетные файлы / DB Jobs")
+Rel(async_layer, dotnet_service, "Передача партнерских данных", "Batch / Очереди")
+Rel(async_layer, py_analytics, "Передача batch/async данных", "CSV / Файлы")
+
+' Выход наружу к партнерам
+Rel(payment_orchestration, payment_providers, "Создание платежной сессии", "Синхронный HTTP/REST [ЗАВИСИМОСТЬ]")
+Rel(delivery_routing, delivery_partners, "Синхронное / смешанное резервирование", "Синхронный HTTP/REST")
+Rel(dotnet_service, delivery_partners, "Партнерские логистические интеграции", "REST / SOAP [ХАОС]")
+Rel(async_layer, delivery_partners, Партнерские логистические интеграции")
+
+@enduml
