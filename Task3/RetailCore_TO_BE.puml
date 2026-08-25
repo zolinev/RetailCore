@@ -1,0 +1,87 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+
+LAYOUT_WITH_LEGEND()
+LAYOUT_LEFT_RIGHT()
+
+title C4 System Context Diagram: RetailCore Platform TO-BE Скорректированная
+
+' Внешние участники
+Person(customer, "Конечный клиент", "Оформляет заказы через цифровые витрины.")
+Person(support, "Оператор поддержки", "Разбирает инциденты через штатные интерфейсы API.")
+Person(business_user, "Бизнес-пользователь", "Просматривает отчеты и управляет операционными параметрами.")
+
+' Внешние соседние системы и партнеры
+System_Ext(bi_system, "Внутренние BI / Отчёты", "Аналитическая система компании. Изолирована от операционной базы.")
+System_Ext(marketplaces, "Внешние Маркетплейсы", "Передают заказы по Push-модели.")
+System_Ext(payment_providers, "Платёжные провайдеры", "Внешние шлюзы эквайринга.")
+System_Ext(delivery_partners, "Службы доставки", "Зоопарк внешних логистических API.")
+
+' Граница платформы RetailCore
+System_Boundary(retail_core, "Платформа RetailCore (Целевой контур)") {
+
+    System(channels, "Интернет-магазин и Мобильные каналы", "Интерфейсы взаимодействия с клиентом (без изменений).")
+
+    ' Единственный оркестратор создания заказа и платежа — внутри монолита
+    System_Boundary(java_monolith_boundary, "Java-монолит [ЦЕНТРАЛЬНЫЙ ОРКЕСТРАТОР ОФОРМЛЕНИЯ]") {
+        System(order_api, "Checkout / Order API", "Входная точка для создания заказов.")
+        System(pricing, "Pricing & Promo Logic", "Расчет цен и акций.")
+        System(processing, "Order Processing", "Единый оркестратор транзакции: создает заказ, резервирует товар в БД и инициирует платеж.")
+        System(payment_orchestration, "Payment Orchestration", "Управляет синхронными финансовыми сессиями эквайринга.")
+    }
+
+    ' Брокер сообщений — шина данных
+    System(event_bus, "Брокер сообщений (Event Bus)", "Центральная шина обмена событиями (AMQP / Kafka).")
+
+    ' ЗОНА ТРАНСФОРМАЦИИ 1: Оркестратор ПОСТ-ОБРАБОТКИ и Жизненного цикла
+    System(workflow_engine, "Workflow Engine (Post-Order Machine)", "НОВЫЙ КОМПОНЕНТ: Берет управление заказом ПОСЛЕ оплаты/создания. Оркестрирует сложные асинхронные цепочки: логистику, отмены, возвраты. Убирает хаос статусов из бэтчей и СУБД.")
+
+    ' ЗОНА ТРАНСФОРМАЦИИ 2: ЕДИНЫЙ СЕРВИС ЛОГИСТИКИ (ACL)
+    System(logistics_gateway, "Единый сервис логистики (Gateway / ACL)", "НОВЫЙ ЕДИНЫЙ МОДУЛЬ: Скрывает хаос партнерских API. Управляет очередями, дедупликацией и повторными попытками. Общается только с шиной.")
+
+    ' Изолированные контейнеры данных
+    SystemDb(oracle_db, "Операционная СУБД Oracle (OLTP)", "Разгружена. Хранит только горячие транзакции (<90 дней) и справочники.")
+    SystemDb(read_replica, "Аналитическая Read-Replica", "Реплика данных для тяжелых выборок аналитики.")
+    SystemDb(cold_archive, "Холодный архив данных", "Хранилище для терабайт исторической информации.")
+
+    System(py_analytics, "Python Analytics Jobs", "Скрипты выгрузок. Переведены на чтение из Event Bus и Read-Replica.")
+    System(admin_tools, "Admin / Support Tools", "Административный UI. Работает со статусами строго через Workflow Engine.")
+}
+
+' Потоки данных: Пользователи
+Rel(customer, channels, "Взаимодействие", "HTTPS")
+Rel(support, admin_tools, "Разбор обращений", "Web UI")
+Rel(business_user, bi_system, "Просмотр отчетов", "Visual")
+
+' Потоки внутри ядра оформления (Чистый монолитный транзакционный контур)
+Rel(channels, order_api, "create/update order", "Синхронный HTTP/REST API")
+Rel(marketplaces, order_api, "Передают заказы", "Синхронный HTTP/REST API")
+Rel(order_api, pricing, "Расчет цены", "Внутренний вызов")
+Rel(order_api, processing, "Обработка заказа", "Внутренний вызов")
+Rel(processing, oracle_db, "Запись горячей транзакции и резерва", "JDBC / SQL")
+Rel(processing, payment_orchestration, "Инициировать оплату", "Внутренний вызов")
+Rel(payment_orchestration, payment_providers, "Создание сессии", "Синхронный HTTP/REST")
+
+' Переход в асинхронный контур после успешного оформления заказа
+Rel(processing, event_bus, "Публикует событие 'Заказ Создан / Оплачен'", "Асинхронная отправка")
+
+' Оркестрация жизненного цикла заказа Workflow-движком
+Rel(event_bus, workflow_engine, "Подхватывает заказ на пост-обработку", "Асинхронная подписка")
+Rel(workflow_engine, event_bus, "Инициирует шаги логистики, публикует смены статусов", "Публикация команд/событий")
+
+' Взаимодействие Логистического шлюза с шиной и партнерами
+Rel(event_bus, logistics_gateway, "Принимает команды на резерв доставки", "Асинхронная подписка")
+Rel(logistics_gateway, event_bus, "Возвращает канонические статусы доставки", "Публикация событий")
+Rel(logistics_gateway, delivery_partners, "Интегрируется с каждым партнером по его протоколу", "REST / SOAP / Batch / Polling")
+
+' Аналитика и BI
+Rel(event_bus, py_analytics, "Слушает поток изменений", "Асинхронная подписка")
+Rel(oracle_db, read_replica, "Асинхронная репликация данных", "Системный CDC")
+Rel(bi_system, read_replica, "Тяжелые отчетные запросы", "Прямой SQL-доступ")
+Rel(oracle_db, cold_archive, "Перенос исторических данных >90 дней", "Ночной пакетный скрипт")
+
+' Контур поддержки работает через Workflow Engine, защищая State Machine от ручных апдейтов СУБД
+Rel(admin_tools, workflow_engine, "Корректировка состояний и отмены через API", "HTTP / REST API")
+
+@enduml
